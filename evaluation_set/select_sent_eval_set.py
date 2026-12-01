@@ -1,38 +1,11 @@
-"""
-select_sent_eval_set.py
------------------------
-Selects a 40-sentence evaluation set from the Pharasiot treebank using
-stratified greedy selection. The goal is a balanced sample that:
-  * covers a range of sentence lengths (short/medium/long)
-  * covers a range of syntactic complexity (simple/mid/complex)
-  * includes both direct-speech and narrative registers
-  * includes enough sentences with contact-induced phenomena
-    (postposed adpositions, gender mismatches, borrowings, etc.)
-  * avoids near-duplicates (sentences that share many content words)
+"""Select the 40-sentence evaluation set by stratified greedy sampling.
 
-The selection has three types of constraints:
+Hard quotas fix the number of sentences per length band, complexity band and
+register; soft targets reward contact-induced features; a candidate sharing
+more than half of its content lemmas with a selected sentence is rejected.
 
-  * HARD QUOTAS
-    For length, complexity, and register, we set exact counts.
-    A candidate sentence is only accepted if picking it wouldn't
-    exceed any of these quotas.
-
-  * SOFT TARGETS
-    For contact-induced features (postposed adpositions, borrowings,
-    etc.), we score each candidate based on how much it helps us reach
-    the target. Higher score = closer to the desired distribution.
-
-  * NEAR-DUPLICATE REJECTION
-    If a candidate shares more than 50% of its content lemmas with an
-    already-picked sentence, we reject it. This keeps the sample
-    lexically diverse.
-
-Usage:
-  python3 select_sent_eval_set.py <sentences.tsv> <n_sentences>
-
-Output:
-  eval_set_40.tsv           (the 40 selected sentences with their features)
-  translation_template.tsv  (a helper file for the user to add Greek translations)
+Usage: python3 select_sent_eval_set.py sentences.tsv [n]
+Writes eval_set_40.tsv and a translation template for the Greek versions.
 """
 
 import sys
@@ -40,44 +13,30 @@ import csv
 import random
 
 
-# ---------------------------------------------------------------------------
 # Constants and configuration
-# ---------------------------------------------------------------------------
 
 SEED = 7  # for reproducibility
 
 # How many sentences we want in the eval set (overridable by CLI arg)
 DEFAULT_TARGET_TOTAL = 40
 
-# ---- HARD QUOTAS ----
-# Length quotas: exact counts per length band
-# These sum to 40 (12 + 16 + 12)
 LENGTH_QUOTAS = {
     "short": 12,
     "medium": 16,
     "long": 12,
 }
 
-# Complexity quotas: exact counts per complexity band
-# These also sum to 40 (12 + 14 + 14)
 COMPLEXITY_QUOTAS = {
     "simple": 12,
     "mid": 14,
     "complex": 14,
 }
 
-# Register quotas: reflect the corpus proportions
-# In the whole treebank about 34% of sentences are direct speech and 66%
-# are narrative; we keep the same ratio in the eval set.
 REGISTER_QUOTAS = {
     "direct": 14,
     "narrative": 26,
 }
 
-# ---- SOFT TARGETS ----
-# These are goals we try to reach but don't strictly enforce. For each
-# feature we know how many sentences in the treebank have it, and we
-# target a proportional number in the eval set.
 SOFT_TARGETS = {
     "postadp_gte_1": 6,        # at least 1 postposed adposition
     "relcl_gte_1": 3,          # at least 1 relative clause
@@ -90,27 +49,15 @@ SOFT_TARGETS = {
     "neg_gte_1": 6,            # at least 1 negation
 }
 
-# Weight for the lexical-novelty bonus. A sentence gets a bonus for
-# introducing lemmas that haven't appeared in already-picked sentences.
-# This encourages lexical diversity beyond just avoiding duplicates.
 NOVELTY_WEIGHT = 0.34
 
-# Threshold for near-duplicate rejection.
-# If two sentences share more than this fraction of content lemmas, we
-# consider them near-duplicates.
 NEAR_DUPLICATE_JACCARD = 0.5
 
 
-# ---------------------------------------------------------------------------
 # Helper: load sentences from the TSV
-# ---------------------------------------------------------------------------
 
 def load_sentences(sentences_path):
-    """Load the sentences.tsv file into a list of dicts.
-
-    Each dict has all the feature columns. Numeric columns get converted
-    from strings to integers.
-    """
+    """Load the sentences.tsv file into a list of dicts."""
     numeric_columns = ["len", "borrow", "adp", "propn", "pron", "pron3",
                        "neg", "postsubj", "postobj", "postadp", "gendermis",
                        "depth", "n_sub", "n_conj", "relcl", "cscore",
@@ -133,18 +80,8 @@ def load_sentences(sentences_path):
     return sentences
 
 
-# ---------------------------------------------------------------------------
-# Helper: extract content lemmas from a sentence's raw text
-# ---------------------------------------------------------------------------
-
 def get_content_words(sentence_text):
-    """Extract a set of content-ish tokens from raw text.
-
-    We don't have lemma info in sentences.tsv (only features), so we
-    approximate by taking the text, lowercasing, and splitting on
-    non-alphabetic characters. This is a crude approximation of "content
-    words" but it works well for detecting near-duplicates.
-    """
+    """Extract a set of content-ish tokens from raw text."""
     import re
     text = sentence_text.lower()
     # Match sequences of letters (both Latin and Greek)
@@ -152,16 +89,8 @@ def get_content_words(sentence_text):
     return set(tokens)
 
 
-# ---------------------------------------------------------------------------
-# Helper: compute Jaccard similarity between two sets
-# ---------------------------------------------------------------------------
-
 def jaccard_similarity(set_a, set_b):
-    """How similar are two sets of words? Returns a number from 0 to 1.
-
-    Jaccard = size of intersection / size of union.
-    0 means no overlap, 1 means identical.
-    """
+    """How similar are two sets of words? Returns a number from 0 to 1."""
     if not set_a and not set_b:
         return 0.0
     intersection = set_a & set_b
@@ -169,36 +98,18 @@ def jaccard_similarity(set_a, set_b):
     return len(intersection) / len(union)
 
 
-# ---------------------------------------------------------------------------
-# Helper: check if a candidate meets each hard quota
-# ---------------------------------------------------------------------------
-
 def can_still_add(candidate, picked_counts, quotas):
-    """Check whether adding `candidate` would exceed a hard quota.
-
-    picked_counts is a dict counting how many of each type we've picked
-    so far, e.g. {"short": 3, "medium": 5, "long": 2}.
-
-    Returns True if the candidate fits within the quotas, False if adding
-    it would push us over.
-    """
+    """Check whether adding `candidate` would exceed a hard quota."""
     for category, target in quotas.items():
         already_have = picked_counts.get(category, 0)
         if already_have >= target:
-            # We're already at or over the target for this category
-            # Check if the candidate falls into this category
             if categorize(candidate, quotas) == category:
                 return False
     return True
 
 
 def categorize(candidate, quotas):
-    """Return the category name that `candidate` belongs to for a set of
-    quotas.
-
-    Different quotas have different categorization rules, so we look at
-    the quota keys to figure out what to check.
-    """
+    """Return the category name that `candidate` belongs to for a set of quotas."""
     # For length quotas, check the "band" column
     if "short" in quotas:
         return candidate.get("band", "medium")
@@ -211,21 +122,13 @@ def categorize(candidate, quotas):
     return None
 
 
-# ---------------------------------------------------------------------------
 # Helper: score a candidate for the soft targets
-# ---------------------------------------------------------------------------
 
 def score_candidate(candidate, soft_picked_counts, seen_lemmas):
-    """Give a candidate sentence a score based on how much it helps us
-    reach the soft targets, plus a bonus for introducing new lemmas.
-
-    Higher score = better candidate.
-    """
+    """Give a candidate sentence a score based on how much it helps us reach
+    the soft targets, plus a bonus for introducing new lemmas."""
     score = 0.0
 
-    # --- Soft target bonuses ---
-    # For each soft target we haven't reached yet, give a bonus if this
-    # candidate has that feature.
     if candidate["postadp"] >= 1 and soft_picked_counts["postadp_gte_1"] < SOFT_TARGETS["postadp_gte_1"]:
         score += 1
     if candidate["relcl"] >= 1 and soft_picked_counts["relcl_gte_1"] < SOFT_TARGETS["relcl_gte_1"]:
@@ -249,8 +152,6 @@ def score_candidate(candidate, soft_picked_counts, seen_lemmas):
         if soft_picked_counts["borrow_low"] < SOFT_TARGETS["borrow_low"]:
             score += 1
 
-    # --- Novelty bonus ---
-    # Give extra credit for lemmas we haven't seen yet in picked sentences.
     candidate_lemmas = get_content_words(candidate["text"])
     new_lemmas = candidate_lemmas - seen_lemmas
     if candidate_lemmas:
@@ -262,13 +163,9 @@ def score_candidate(candidate, soft_picked_counts, seen_lemmas):
     return score
 
 
-# ---------------------------------------------------------------------------
-# Helper: update the picked counts after adding a sentence
-# ---------------------------------------------------------------------------
-
 def update_soft_counts(candidate, soft_picked_counts):
-    """After adding a candidate, bump the soft-target counts for any
-    features it has."""
+    """After adding a candidate, bump the soft-target counts for any features
+    it has."""
     if candidate["postadp"] >= 1:
         soft_picked_counts["postadp_gte_1"] += 1
     if candidate["relcl"] >= 1:
@@ -290,16 +187,10 @@ def update_soft_counts(candidate, soft_picked_counts):
         soft_picked_counts["borrow_low"] += 1
 
 
-# ---------------------------------------------------------------------------
 # The greedy selection loop
-# ---------------------------------------------------------------------------
 
 def select_sentences(sentences, target_total):
-    """Run the stratified greedy selection.
-
-    Returns a list of the chosen sentence dicts, in the order they were
-    picked.
-    """
+    """Run the stratified greedy selection."""
     random.seed(SEED)
 
     # Skip title sentences (their sent_id ends with "Title")
@@ -326,7 +217,6 @@ def select_sentences(sentences, target_total):
         best_score = -1
         best_index = -1
 
-        # Shuffle a bit so equal-scoring candidates don't always tie the same way
         shuffled_candidates = candidates[:]
         random.shuffle(shuffled_candidates)
 
@@ -400,9 +290,7 @@ def select_sentences(sentences, target_total):
     return picked
 
 
-# ---------------------------------------------------------------------------
 # Write outputs
-# ---------------------------------------------------------------------------
 
 def write_eval_set(picked, output_path):
     """Write the picked sentences (with all features) to a TSV file."""
@@ -423,11 +311,7 @@ def write_eval_set(picked, output_path):
 
 
 def write_translation_template(picked, output_path):
-    """Write a simpler file for the user to fill in Greek translations.
-
-    This template has 4 columns:
-      sent_id, pharasiot_text, english_text (empty), greek_translation_FILL_IN
-    """
+    """Write a translation template with an empty Greek column."""
     columns = ["sent_id", "pharasiot_text", "english_text",
                "greek_translation_FILL_IN"]
 
@@ -439,7 +323,7 @@ def write_translation_template(picked, output_path):
                 sentence["sent_id"],
                 sentence["text"],
                 "",  # English translation, to be added later
-                "",  # Greek translation, for the user to fill in
+                "",  # Greek translation, filled in by hand
             ]
             writer.writerow(row)
 
@@ -456,9 +340,7 @@ def write_sentences_file(picked, output_path):
     print(f"  Wrote {output_path}")
 
 
-# ---------------------------------------------------------------------------
 # Main entry point
-# ---------------------------------------------------------------------------
 
 def main():
     if len(sys.argv) < 2:

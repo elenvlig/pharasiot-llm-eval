@@ -1,43 +1,11 @@
-"""
-select_paragraph_pool.py
----------------------------
-Selects 15 paragraphs (4 consecutive sentences each) from the Pharasiot
-treebank. These paragraphs will be used for the three paragraph-level tasks
-in the evaluation (factual prompts, context tracking, and discourse continuation).
+"""Select the 15 four-sentence paragraphs for the paragraph-level tasks.
 
-Selection logic:
+Windows of four consecutive sentences are filtered (no overlap with the
+evaluation set, no colon-final bridge sentence, at least 20 tokens), scored
+by content richness and picked greedily per fairytale.
 
-  For each of the 6 fairytales (F1 through F6):
-
-    (1) Find all 4-sentence windows made of consecutive sentence positions.
-        (e.g. sentences at positions 5, 6, 7, 8 in a fairytale)
-
-    (2) Filter out any window that:
-        - contains a sentence already in the evaluation set (would leak
-          the test set into the paragraph pool)
-        - has a "bridge" 4th sentence that ends with a colon (like
-          "And X said:") - these set up direct speech and are content-free
-        - is too short overall (fewer than 20 tokens total)
-
-    (3) Score each remaining window by content richness (length,
-        3rd-person pronouns, proper nouns, syntactic complexity).
-
-    (4) Greedily pick the highest-scoring windows for each fairytale,
-        skipping ones that overlap with already-picked windows or that
-        are near-duplicates of them.
-
-  The number picked per fairytale is set by TARGET_PER_FAIRYTALE.
-  F4 only has 11 sentences so we can only fit 1 paragraph from it;
-  the others fit 2 or 3.
-
-The seed is fixed so re-running gives the same paragraphs.
-
-Usage:
-  python3 select_paragraph_pool.py <sentences.tsv> <eval_set_40.tsv> <pharasiot.conllu>
-
-Output:
-  paragraph_pool_15.tsv                  (the 15 selected paragraphs)
-  paragraph_translation_template.tsv     (for the user to add Greek translations)
+Usage: python3 select_paragraph_pool.py sentences.tsv eval_set_40.tsv pharasiot.conllu
+Writes paragraph_pool_15.tsv and a translation template.
 """
 
 import sys
@@ -49,19 +17,10 @@ import random
 SEED = 7           # fixed seed for reproducibility
 WINDOW_SIZE = 4    # each paragraph is 4 consecutive sentences
 
-# Minimum total length of a window (in tokens). Very short windows lack
-# substantive content for the paragraph-level tasks. This threshold was
-# chosen after seeing that windows below ~20 tokens were fragmentary.
 MIN_TOTAL_LENGTH = 20
 
-# Near-duplicate rejection: if two windows share more than this fraction
-# of content tokens, we treat them as near-duplicates and skip.
 NEAR_DUPLICATE_JACCARD = 0.35
 
-# How many paragraphs to pick per fairytale.
-# F4 is small (only 11 sentences total, 1 of which is in the eval set)
-# so we can only fit 1 non-overlapping 4-sentence window there.
-# We redistribute the "missing" slot to F6 to keep the total at 15.
 TARGET_PER_FAIRYTALE = {
     1: 3,
     2: 3,
@@ -73,11 +32,7 @@ TARGET_PER_FAIRYTALE = {
 
 # Parsing a sentence ID into (fairytale number, position)
 def parse_sent_id(sent_id):
-    """Turn a sentence ID like 'Fairytale1.7' into (1, 7).
-
-    Title sentences (like 'Fairytale1.0Title') return (None, None) because
-    we don't want to include titles in our paragraph windows.
-    """
+    """Turn a sentence ID like 'Fairytale1.7' into (1, 7)."""
     match = re.match(r"Fairytale(\d+)\.(\d+)(Title)?$", sent_id)
     if match is None:
         return None, None
@@ -91,15 +46,7 @@ def parse_sent_id(sent_id):
 
 # Loading  sentences from the sentences.tsv file
 def load_sentences(sentences_path):
-    """Load sentences.tsv and return a list of dicts.
-
-    Each dict has all the feature columns plus two extra fields we add:
-      _fairytale : the fairytale number (an int)
-      _position  : the sentence's position within the fairytale (an int)
-
-    We skip title sentences and sentences from Fairytale8 (which only has
-    3 sentences total, not enough for a 4-sentence window).
-    """
+    """Load sentences.tsv and return a list of dicts."""
     numeric_columns = ["len", "pron3", "propn", "cscore"]
 
     sentences = []
@@ -132,11 +79,7 @@ def load_sentences(sentences_path):
 
 #Loading the set of sentence IDs in the evaluation set
 def load_eval_ids(eval_set_path):
-    """Return the set of sentence IDs that are in the evaluation set.
-
-    We use this set to make sure we don't include any eval-set sentences
-    in the paragraph pool (that would leak the test set).
-    """
+    """Return the set of sentence IDs that are in the evaluation set."""
     eval_ids = set()
     with open(eval_set_path, encoding="utf-8") as f:
         reader = csv.DictReader(f, delimiter="\t")
@@ -145,15 +88,9 @@ def load_eval_ids(eval_set_path):
     return eval_ids
 
 
-
 # Loading  English glosses from the CoNLL-U file
 def load_english_glosses(conllu_path):
-    """Read the CoNLL-U file and pull out the '# text_en =' lines.
-
-    Returns a dict mapping sentence ID to its English gloss. We use these
-    English glosses in the translation template to help the user (and
-    reviewers) understand the Pharasiot without having to know the dialect.
-    """
+    """Read the CoNLL-U file and pull out the '# text_en =' lines."""
     glosses = {}
     current_sent_id = None
 
@@ -174,18 +111,7 @@ def load_english_glosses(conllu_path):
 
 # Checking whether a sentence is a "bridge" to direct speech
 def is_bridge_sentence(text):
-    """A bridge sentence is one that sets up direct speech following it.
-
-    In the Pharasiot treebank, bridges are marked by ending with a colon
-    (possibly followed by a closing quote), for example:
-
-      "Einanan tzai tou horou ta haivana:"     (And the village animals said:)
-      "To lahtori ipen 'ti:"                   (The rooster said:)
-
-    We reject windows whose last sentence is a bridge, because for the
-    discourse-continuation task the model would have to predict a content-
-    free "correct answer".
-    """
+    """A bridge sentence is one that sets up direct speech following it."""
     # Strip trailing whitespace and any closing quotation mark
     stripped = text.rstrip()
     if stripped.endswith("\u00bb"):  # "»" - right-pointing double angle quote
@@ -194,17 +120,11 @@ def is_bridge_sentence(text):
     return stripped.endswith(":")
 
 
-# ---------------------------------------------------------------------------
 # Find all candidate windows for each fairytale
-# ---------------------------------------------------------------------------
 
 def find_candidate_windows(sentences, eval_ids):
-    """Look at every possible 4-sentence window in each fairytale and
-    return only the ones that pass all our filters.
-
-    Returns a dict:  fairytale_number -> list of windows.
-    Each window is a list of 4 sentence dicts.
-    """
+    """Look at every possible 4-sentence window in each fairytale and return
+    only the ones that pass all our filters."""
     # Group sentences by fairytale
     sentences_by_fairytale = {}
     for sentence in sentences:
@@ -225,9 +145,6 @@ def find_candidate_windows(sentences, eval_ids):
         for i in range(len(fairytale_sentences) - WINDOW_SIZE + 1):
             window = fairytale_sentences[i : i + WINDOW_SIZE]
 
-            # --- Filter 1: sentences must be strictly consecutive ---
-            # If the treebank is missing any sentence (say position 5 skipped),
-            # we don't want to join sentence 4 to sentence 6.
             positions = [s["_position"] for s in window]
             first_position = positions[0]
             last_position = positions[-1]
@@ -264,17 +181,7 @@ def find_candidate_windows(sentences, eval_ids):
 
 # Statifying content 
 def score_window(window):
-    """Give a window a richness score. Higher = better paragraph.
-
-    The scoring combines four things:
-      - total length (longer = more content to ask questions about)
-      - 3rd-person pronouns (help coreference resolution items)
-      - proper nouns (help entity-tracking items)
-      - syntactic complexity (varied sentence structures)
-
-    Weights were chosen so pronouns and proper nouns dominate a bit,
-    but length still matters for filtering out very short windows.
-    """
+    """Give a window a richness score. Higher = better paragraph."""
     total_length = 0
     total_pron3 = 0
     total_propn = 0
@@ -294,15 +201,10 @@ def score_window(window):
     return score
 
 
-# ---------------------------------------------------------------------------
 # Helpers for near-duplicate detection
-# ---------------------------------------------------------------------------
 
 def get_content_tokens(window):
-    """Extract a set of alphabetic tokens from a window's combined text.
-
-    We use this to compare two windows for near-duplication.
-    """
+    """Extract a set of alphabetic tokens from a window's combined text."""
     combined_text = ""
     for sentence in window:
         combined_text += sentence["text"].lower() + " "
@@ -313,11 +215,7 @@ def get_content_tokens(window):
 
 
 def jaccard(set_a, set_b):
-    """Return the Jaccard similarity between two token sets.
-
-    Jaccard = size of intersection divided by size of union.
-    0 means no overlap, 1 means identical.
-    """
+    """Return the Jaccard similarity between two token sets."""
     if not set_a and not set_b:
         return 0.0
     intersection = set_a & set_b
@@ -325,17 +223,12 @@ def jaccard(set_a, set_b):
     return len(intersection) / len(union)
 
 
-# ---------------------------------------------------------------------------
 # Greedy selection of paragraphs
-# ---------------------------------------------------------------------------
 
 def select_paragraphs(candidates, targets):
-    """Greedy pick: for each fairytale, pick the top-scoring windows that:
-      - don't overlap with already-picked windows in the same fairytale
-      - aren't near-duplicates of already-picked windows
-
-    Returns a list of (fairytale_number, window) tuples in selection order.
-    """
+    """Greedy pick: for each fairytale, pick the top-scoring windows that: -
+    don't overlap with already-picked windows in the same fairytale - aren't
+    near-duplicates of already-picked windows"""
     rng = random.Random(SEED)
     selected = []
 
@@ -348,9 +241,6 @@ def select_paragraphs(candidates, targets):
             print(f"  WARNING: no valid windows for Fairytale{fairytale_num}")
             continue
 
-        # --- Score each window and sort by score (highest first) ---
-        # We also include a small random number for tie-breaking, so equal
-        # scores don't always come out in the same order.
         scored_windows = []
         for window in available_windows:
             score = score_window(window)
@@ -407,8 +297,7 @@ def select_paragraphs(candidates, targets):
 
 def write_paragraph_pool(selected, output_path):
     """Write paragraph_pool_15.tsv: the pool of selected paragraphs with
-    metadata like their sentence IDs, combined text, and scoring info.
-    """
+    metadata like their sentence IDs, combined text, and scoring info."""
     columns = ["paragraph_id", "fairytale", "sent_ids", "text",
                "total_length", "total_pron3", "total_propn",
                "total_complexity", "score"]
@@ -441,12 +330,8 @@ def write_paragraph_pool(selected, output_path):
 
 
 def write_translation_template(selected, glosses, output_path):
-    """Write paragraph_translation_template.tsv: the file for the user to
-    fill in Greek translations.
-
-    Includes the Pharasiot text and the English glosses (concatenated per
-    paragraph) so the user has both as reference.
-    """
+    """Write paragraph_translation_template.tsv, with an empty column to fill
+    in Greek translations."""
     columns = ["paragraph_id", "fairytale", "sent_ids", "pharasiot_text",
                "english_text", "greek_translation_FILL_IN"]
 

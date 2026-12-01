@@ -1,27 +1,12 @@
 #!/usr/bin/env python3
-"""
-generate_prompts.py — Phase 3, Script 1
+"""Build the prompts and answer keys for one task from its gold file.
 
-Reads a gold TSV, applies a .txt prompt template, and writes model-ready prompts.
+Usage: python generate_prompts.py --task lexical_translation --seed 7 42
 
-    python generate_prompts.py --task lexical_translation
-
-Outputs (per task, both conditions):
-    prompts/{task}_{condition}.jsonl     one prompt object per line
-    metadata/{task}_{condition}.tsv      same info, Excel-inspectable
-    logs/{task}_skipped.tsv              items skipped + why
-    logs/{task}_greek_target_review.tsv  items where the Greek target form was guessed
-
-Design constraints (from phase3_handoff.md):
-  - templates live in .txt files, never hardcoded here
-  - option order is seeded PER ITEM, and is IDENTICAL across the two conditions
-    (so Pharasiot vs Greek is a properly paired comparison)
-  - incomplete gold items are skipped and logged, never crash the run
-  - prompts are model-agnostic: no chat template, no BOS/EOS, no system prompt.
-    run_model.py applies each model's own chat template. This is what lets the
-    same prompt file be sent to Krikri, Meltemi and Llama.
-
-Author: Eleni Vligouridou
+Option order is seeded per item and identical in the two conditions, so the
+Pharasiot and Greek prompts form a paired comparison. Prompts carry no chat
+template; each model's own template is applied at inference time.
+Writes prompts/*.jsonl and metadata/*.tsv; skipped items are logged.
 """
 
 import argparse
@@ -39,7 +24,6 @@ LETTERS = ["α", "β", "γ", "δ", "ε", "στ"]
 
 NLI_POOL = []  # populated from the gold file; see build_nli
 
-# Template placeholder names for options, in order: {option_a}, {option_b}, ...
 OPTION_KEYS = ["option_a", "option_b", "option_c", "option_d", "option_e", "option_f"]
 
 
@@ -60,20 +44,13 @@ def tokenize_greek(sentence):
 
 
 def find_target_in_greek(gloss, greek_sentence):
-    """
-    Locate the form of `gloss` as it actually appears in `greek_sentence`.
-
-    The gold file stores the gloss in citation form, but the Greek sentence
-    contains it inflected. Returns (surface_form, match_method).
-    match_method is one of: exact, caseless, accentless, stem, fallback.
-    """
+    """Locate the form of `gloss` as it actually appears in `greek_sentence`."""
     if not gloss or not greek_sentence:
         return gloss, "fallback"
 
     tokens = tokenize_greek(greek_sentence)
     gloss_words = tokenize_greek(gloss)
 
-    # Multi-word glosses: don't try to be clever, use the gloss as written.
     if len(gloss_words) != 1:
         return gloss, "fallback"
 
@@ -106,17 +83,7 @@ def find_target_in_greek(gloss, greek_sentence):
     return gloss, "fallback"
 
 
-# --------------------------------------------------------------------------
 # Task registry
-# --------------------------------------------------------------------------
-# Each task declares:
-#   gold_file       filename inside --gold-dir
-#   required        columns that must be non-empty or the item is skipped
-#   n_options       number of answer choices
-#   build           row -> (fields_by_condition, options, correct_text, gold_meta, notes)
-#
-# `fields_by_condition` maps "pharasiot"/"greek" to the non-option placeholders
-# that the template needs for that condition.
 
 def build_lexical_translation(row, condition_notes):
     """Build one lexical-translation item from a gold row. Pharasiot only."""
@@ -183,17 +150,9 @@ def build_topic(row, condition_notes):
 
 
 def build_nli(row, condition_notes):
-    """
-    Four Greek candidate sentences; the model picks the one entailed by the
+    """Four Greek candidate sentences; the model picks the one entailed by the
     Pharasiot premise. Distractors are this row's contradiction and neutral
-    hypotheses, plus one drawn from a different item.
-
-    The fourth distractor is taken from another row's entailment hypothesis
-    rather than from the narrative text, so all four options share the same
-    register. A raw corpus sentence would be stylistically obvious and could be
-    excluded without any reasoning, which would make the item easier than
-    intended.
-    """
+    hypotheses, plus one drawn from a different item."""
     base = row["item_id"].strip()
     correct = row["entailment_greek"].strip()
 
@@ -217,11 +176,9 @@ def build_nli(row, condition_notes):
 
 
 def build_factual(row, condition_notes):
-    """
-    Paragraph-level factual QA. The question and all four options are in
+    """Paragraph-level factual QA. The question and all four options are in
     Standard Greek in both conditions; only the paragraph changes. So the
-    Pharasiot condition is cross-variety comprehension, as with NLI.
-    """
+    Pharasiot condition is cross-variety comprehension, as with NLI."""
     fields = {
         "pharasiot": {"paragraph": row["context_paragraph_pharasiot"].strip(),
                       "question": row["question_greek"].strip()},
@@ -238,12 +195,10 @@ def build_factual(row, condition_notes):
 
 
 def build_discourse(row, condition_notes):
-    """
-    Which sentence continues the passage? Unlike the other paragraph tasks,
-    the candidate continuations exist in both varieties, so each condition is
-    presented entirely in its own variety rather than cross-variety.
-    The correct continuation is always index 0 before shuffling.
-    """
+    """Which sentence continues the passage? Unlike the other paragraph tasks,
+    the candidate continuations exist in both varieties, so each condition
+    is presented entirely in its own variety rather than cross-variety. The
+    correct continuation is always index 0 before shuffling."""
     fields = {
         "pharasiot": {"paragraph": row["context_pharasiot"].strip()},
         "greek": {"paragraph": row["context_greek"].strip()},
@@ -326,29 +281,18 @@ TASKS = {
             "distractor_3",
         ],
         "n_options": 4,
-        # Pharasiot only. The Greek version of this task is degenerate: the Greek
-        # sentence contains the gloss, so the answer sits inside the question.
-        # Chance level (25%) is the baseline for this task instead.
         "conditions": ["pharasiot"],
         "build": build_lexical_translation,
     },
-    # --- Step 2 and 3 tasks plug in here, same shape -----------------------
-    # "sentiment": {...}, "topic": {...}, "nli": {...},
-    # "factual": {...}, "context_tracking": {...}, "discourse_continuation": {...}
 }
 
 
-
-# --------------------------------------------------------------------------
 # Core generation
-# --------------------------------------------------------------------------
 
 def load_template(templates_dir, task, condition, lang):
-    """
-    Resolve a template file. Tries the language-specific name first so an
+    """Resolve a template file. Tries the language-specific name first so an
     English-instruction control run can coexist with the Greek default:
-        {task}_{condition}.{lang}.txt   ->  {task}_{condition}.txt
-    """
+    {task}_{condition}.{lang}.txt -> {task}_{condition}.txt"""
     candidates = []
     if lang != "el":
         candidates.append(templates_dir / f"{task}_{condition}.{lang}.txt")
@@ -363,10 +307,9 @@ def load_template(templates_dir, task, condition, lang):
 
 
 def shuffle_options(options, seed, task, item_id):
-    """
-    Deterministic per-item shuffle. The seed deliberately excludes `condition`
-    so option positions are identical in the Pharasiot and Greek prompts.
-    """
+    """Deterministic per-item shuffle. The seed deliberately excludes
+    `condition` so option positions are identical in the Pharasiot and Greek
+    prompts."""
     rng = random.Random(f"{seed}::{task}::{item_id}")
     shuffled = list(options)
     rng.shuffle(shuffled)
@@ -374,20 +317,14 @@ def shuffle_options(options, seed, task, item_id):
 
 
 def clean_cell(value):
-    """
-    Repair the artefacts that survive a trip through Word or Excel:
-      - MICRO SIGN (µ) masquerading as Greek mu (μ)
-      - non-breaking spaces
-      - stray quote marks wrapping a cell
-      - runs of whitespace
-    These look identical on screen but tokenize differently, which would make
-    the Greek condition look harder than it is.
-    """
+    """Repair the artefacts that survive a trip through Word or Excel: - MICRO
+    SIGN (µ) masquerading as Greek mu (μ) - non-breaking spaces - stray
+    quote marks wrapping a cell - runs of whitespace These look identical on
+    screen but tokenize differently, which would make the Greek condition
+    look harder than it is."""
     if value is None:
         return ""
     v = value.replace("\u00b5", "\u03bc").replace("\u00a0", " ")
-    # Latin letters that are visually identical to Greek ones, when they appear
-    # inside a word that is otherwise Greek (a common copy-paste artefact).
     LOOKALIKE = {"o": "ο", "O": "Ο", "A": "Α", "B": "Β", "E": "Ε", "H": "Η",
                  "I": "Ι", "K": "Κ", "M": "Μ", "N": "Ν", "P": "Ρ", "T": "Τ",
                  "X": "Χ", "Y": "Υ", "Z": "Ζ", "v": "ν", "p": "ρ"}
@@ -401,11 +338,10 @@ def clean_cell(value):
 
 
 def read_gold(path, task):
-    """
-    Read a gold TSV by splitting on tabs directly rather than via csv, because
-    a single stray quote in one cell makes the csv module swallow the rows that
-    follow it. Also tolerates a header with more columns than the data rows.
-    """
+    """Read a gold TSV by splitting on tabs directly rather than via csv,
+    because a single stray quote in one cell makes the csv module swallow
+    the rows that follow it. Also tolerates a header with more columns than
+    the data rows."""
     lines = open(path, encoding="utf-8-sig").read().rstrip("\n").split("\n")
     if not lines:
         return []
@@ -416,8 +352,6 @@ def read_gold(path, task):
         fields = [clean_cell(f) for f in line.rstrip("\r").split("\t")]
         fields += [""] * (len(header) - len(fields))
         row = dict(zip(header, fields))
-        # Some gold files identify items by sent_id, or not at all. Either is
-        # fine; we just need a stable per-item key.
         if not row.get("item_id"):
             row["item_id"] = f"{task[:3]}_{n:02d}"
         rows.append(row)
@@ -439,7 +373,6 @@ def generate(task, args, seed):
     if not rows:
         sys.exit(f"ERROR: {gold_path} has no data rows.")
 
-    # Fail early and legibly if the file simply doesn't have the columns we need.
     present = set(rows[0].keys()) | {"item_id"}
     absent = [c for c in spec["required"] if c not in present]
     if absent:
@@ -471,15 +404,7 @@ def generate(task, args, seed):
     greek_notes = []
 
     def emit(item_id, fields, options, correct_text, gold_meta):
-        """
-        Shuffle one item's options and write it into every condition.
-
-        `options` is normally a single list shared by both conditions. For
-        discourse continuation the candidate sentences exist in both varieties,
-        so it may instead be a dict {condition: [...]}. In that case the same
-        permutation is applied to every condition's list, which keeps option
-        positions aligned across conditions and preserves the paired design.
-        """
+        """Shuffle one item's options and write it into every condition."""
         per_condition = isinstance(options, dict)
         reference = options[conditions[0]] if per_condition else options
 
@@ -496,9 +421,6 @@ def generate(task, args, seed):
         random.Random(f"{seed}::{task}::{item_id}").shuffle(order)
         letters = LETTERS[: len(order)]
 
-        # Locate the correct option by its text. It is NOT always the first
-        # element: label-set tasks (sentiment, topic) build a fixed list of
-        # labels and mark whichever one is gold.
         ref_correct = correct_text[conditions[0]] if isinstance(correct_text, dict) else correct_text
         correct_index = next(i for i, t in enumerate(reference)
                              if normalize(t) == normalize(ref_correct))
@@ -543,15 +465,12 @@ def generate(task, args, seed):
             skipped.append({"item_id": item_id, "reason": f"bad data: {e}"})
             continue
 
-        # Most tasks produce one item per gold row. NLI produces three, one per
-        # hypothesis, so a builder may return a list of (item_id, ...) tuples.
         if isinstance(result, list):
             for sub in result:
                 emit(*sub)
         else:
             emit(item_id, *result)
 
-    # --- write outputs ----------------------------------------------------
     suffix = f"_seed{seed}"
     if args.instructions_lang != "el":
         suffix += f"_instr-{args.instructions_lang}"
